@@ -265,13 +265,16 @@ class InventoryModule(BaseInventoryPlugin, Constructable):
         # Names are not unique in CloudStack, count them by id as paging may return an instance twice
         name_count = Counter(name for _id, name in {(i["id"], i["name"]) for i in instances})
 
+        # Groups which may be created below are reserved as well, even if no instance matches
+        reserved = set(C.LOCALHOST).union(self._sanitize_group_name(group) for group in self.get_option("groups") or {})
+
         added = set()
         try:
             for instance in instances:
 
                 # Names are chosen by CloudStack users: variables of a host named like a group would be set for the whole group
                 inventory_name = instance["name"]
-                if not re.fullmatch(r"[\w.-]+", inventory_name) or inventory_name in self.inventory.groups or inventory_name in C.LOCALHOST:
+                if not re.fullmatch(r"[\w.-]+", inventory_name) or inventory_name in self.inventory.groups or inventory_name in reserved:
                     self.display.warning("Skipping instance %r: invalid name, or name of an inventory group or localhost" % inventory_name)
                     continue
                 if name_count[inventory_name] > 1:

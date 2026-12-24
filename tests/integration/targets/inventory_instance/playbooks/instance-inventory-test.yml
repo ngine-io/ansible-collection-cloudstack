@@ -44,9 +44,9 @@
       retries: 2
       delay: 5
 
-    - name: Create instance named like an inventory group
+    - name: Create instances named like an inventory group
       ngine_io.cloudstack.instance:
-        name: cloudstack
+        name: "{{ item }}"
         template: "{{ cs_common_template }}"
         service_offering: "{{ cs_common_service_offering }}"
         zone: "{{ cs_common_zone_basic }}"
@@ -54,6 +54,10 @@
       until: group_named_instance is successful
       retries: 2
       delay: 5
+      loop:
+        - cloudstack
+        # See groups in the inventory configuration
+        - selfnamed
 
     - name: Create filter-by-tags inventory configuration
       ansible.builtin.template:
@@ -93,11 +97,13 @@
           - inventory_all_json._meta.hostvars[inventory_tagged_vm_name].ansible_host.__ansible_unsafe == tagged_inventory_instance.default_ip
           - "'injected' not in inventory_all_json._meta.hostvars[inventory_tagged_vm_name]"
 
-    - name: Verify instance named like an inventory group is skipped
+    - name: Verify instances named like an inventory group are skipped
       ansible.builtin.assert:
         that:
           - "'cloudstack' not in inventory_all_json.cloudstack.hosts"
-          - "'Skipping instance' in inventory_all.stderr"
+          - "'selfnamed' not in inventory_all_json.cloudstack.hosts"
+          - inventory_all.stderr is search("Skipping instance 'cloudstack'")
+          - inventory_all.stderr is search("Skipping instance 'selfnamed'")
 
     - name: Collect filter-by-tags inventory output
       ansible.builtin.command:
