@@ -4,6 +4,14 @@ Apache CloudStack Collection Release Notes
 
 .. contents:: Topics
 
+v3.3.2
+======
+
+Security Fixes
+--------------
+
+- inventory - Instances named like a group defined in ``groups`` are now always skipped with a warning. Previously, such an instance could be targeted instead of the group if no instance matched the group, or cause parsing to fail, resulting in an empty inventory.
+
 v3.3.1
 ======
 
