@@ -265,43 +265,51 @@ class InventoryModule(BaseInventoryPlugin, Constructable):
         # Names are not unique in CloudStack, count them by id as paging may return an instance twice
         name_count = Counter(name for _id, name in {(i["id"], i["name"]) for i in instances})
 
-        for instance in instances:
+        added = set()
+        try:
+            for instance in instances:
 
-            # Names are chosen by CloudStack users: variables of a host named like a group would be set for the whole group
-            inventory_name = instance["name"]
-            if not re.fullmatch(r"[\w.-]+", inventory_name) or inventory_name in self.inventory.groups or inventory_name in C.LOCALHOST:
-                self.display.warning("Skipping instance %r: invalid name, or name of an inventory group or localhost" % inventory_name)
-                continue
-            if name_count[inventory_name] > 1:
-                self.display.warning("Skipping instance %r (%s): name is used by multiple instances" % (inventory_name, instance["id"]))
-                continue
+                # Names are chosen by CloudStack users: variables of a host named like a group would be set for the whole group
+                inventory_name = instance["name"]
+                if not re.fullmatch(r"[\w.-]+", inventory_name) or inventory_name in self.inventory.groups or inventory_name in C.LOCALHOST:
+                    self.display.warning("Skipping instance %r: invalid name, or name of an inventory group or localhost" % inventory_name)
+                    continue
+                if name_count[inventory_name] > 1:
+                    self.display.warning("Skipping instance %r (%s): name is used by multiple instances" % (inventory_name, instance["id"]))
+                    continue
 
-            # we normalize the instance data
-            instance = self.normalize_instance_data(instance)
+                # we normalize the instance data
+                instance = self.normalize_instance_data(instance)
 
-            self.inventory.add_host(inventory_name, group="cloudstack")
+                if inventory_name not in self.inventory.hosts:
+                    added.add(inventory_name)
+                self.inventory.add_host(inventory_name, group="cloudstack")
 
-            for attribute, value in instance.items():
-                # Add all available attributes
-                self.inventory.set_variable(inventory_name, attribute, value)
+                for attribute, value in instance.items():
+                    # Add all available attributes
+                    self.inventory.set_variable(inventory_name, attribute, value)
 
-            # set hostname preference
-            self.inventory.set_variable(inventory_name, "ansible_host", instance[hostname_preference])
+                # set hostname preference
+                self.inventory.set_variable(inventory_name, "ansible_host", instance[hostname_preference])
 
-            # Use constructed if applicable
-            strict = self.get_option("strict")
+                # Use constructed if applicable
+                strict = self.get_option("strict")
 
-            # Composed variables
-            self._set_composite_vars(self.get_option("compose"), instance, inventory_name, strict=strict)
+                # Composed variables
+                self._set_composite_vars(self.get_option("compose"), instance, inventory_name, strict=strict)
 
-            # Complex groups based on jinja2 conditionals, hosts that meet the conditional are added to group
-            self._add_host_to_composed_groups(self.get_option("groups"), instance, inventory_name, strict=strict)
+                # Complex groups based on jinja2 conditionals, hosts that meet the conditional are added to group
+                self._add_host_to_composed_groups(self.get_option("groups"), instance, inventory_name, strict=strict)
 
-            # Create groups based on variable values and add the corresponding hosts to it
-            self._add_host_to_keyed_groups(self.get_option("keyed_groups"), instance, inventory_name, strict=strict)
+                # Create groups based on variable values and add the corresponding hosts to it
+                self._add_host_to_keyed_groups(self.get_option("keyed_groups"), instance, inventory_name, strict=strict)
+        except Exception:
+            # Ansible would continue with the hosts added so far, a play could then target an instance instead of a missing group
+            for inventory_name in added:
+                self.inventory.remove_host(self.inventory.hosts[inventory_name])
+            raise
 
         # Groups may have been created after a host with the same name, Ansible would then target the host instead of the group
-        for inventory_name in name_count:
-            if inventory_name in self.inventory.groups and inventory_name in self.inventory.hosts:
-                self.display.warning("Removing instance %r: name of an inventory group" % inventory_name)
-                self.inventory.remove_host(self.inventory.hosts[inventory_name])
+        for inventory_name in added.intersection(self.inventory.groups):
+            self.display.warning("Removing instance %r: name of an inventory group" % inventory_name)
+            self.inventory.remove_host(self.inventory.hosts[inventory_name])
