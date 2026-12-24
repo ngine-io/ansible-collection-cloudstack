@@ -14,6 +14,8 @@
         inventory_tag_value: "{{ cs_resource_prefix }}-inventory-value"
         inventory_tagged_vm_name: "{{ cs_resource_prefix }}-inventory-tagged-vm"
         inventory_untagged_vm_name: "{{ cs_resource_prefix }}-inventory-untagged-vm"
+        # Must stay plain text and must not override the variables of the tagged instance
+        inventory_injection_group: "web\n  name: {{ cs_resource_prefix }}-inventory-tagged-vm\n  v4_default_ip: 198.51.100.7\n  injected: true"
 
     - name: Create tagged inventory instance
       ngine_io.cloudstack.instance:
@@ -35,9 +37,21 @@
         template: "{{ cs_common_template }}"
         service_offering: "{{ cs_common_service_offering }}"
         zone: "{{ cs_common_zone_basic }}"
+        group: "{{ inventory_injection_group }}"
         tags: []
       register: untagged_inventory_instance
       until: untagged_inventory_instance is successful
+      retries: 2
+      delay: 5
+
+    - name: Create instance named like an inventory group
+      ngine_io.cloudstack.instance:
+        name: cloudstack
+        template: "{{ cs_common_template }}"
+        service_offering: "{{ cs_common_service_offering }}"
+        zone: "{{ cs_common_zone_basic }}"
+      register: group_named_instance
+      until: group_named_instance is successful
       retries: 2
       delay: 5
 
@@ -71,6 +85,19 @@
         that:
           - inventory_tagged_vm_name in inventory_all_json.cloudstack.hosts
           - inventory_untagged_vm_name in inventory_all_json.cloudstack.hosts
+
+    - name: Verify instance values can not inject variables
+      ansible.builtin.assert:
+        that:
+          - inventory_all_json._meta.hostvars[inventory_untagged_vm_name].group.__ansible_unsafe == inventory_injection_group
+          - inventory_all_json._meta.hostvars[inventory_tagged_vm_name].ansible_host.__ansible_unsafe == tagged_inventory_instance.default_ip
+          - "'injected' not in inventory_all_json._meta.hostvars[inventory_tagged_vm_name]"
+
+    - name: Verify instance named like an inventory group is skipped
+      ansible.builtin.assert:
+        that:
+          - "'cloudstack' not in inventory_all_json.cloudstack.hosts"
+          - "'Skipping instance' in inventory_all.stderr"
 
     - name: Collect filter-by-tags inventory output
       ansible.builtin.command:

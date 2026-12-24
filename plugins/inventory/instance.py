@@ -96,79 +96,13 @@ keyed_groups:
     key: tags.sla
 """
 
-# The J2 Template takes 'instance' object as returned from ACS and returns 'instance' object as returned by
-# This inventory plugin.
-# The data structure of this inventory has been designed according to the following criteria:
-# - do not duplicate/compete with Ansible instance facts
-# - do not duplicate/compete with Cloudstack facts modules
-# - hide internal ACS structures and identifiers
-# - if possible use similar naming to previous inventory script
-# - prefer non-existing attributes over null values
-# - populate the data required to group and filter instances
-INVENTORY_NORMALIZATION_J2 = """
----
-instance:
+import re
+from collections import Counter
 
-  name: {{ instance.name }}
-  hostname: {{ instance.hostname or instance.name | lower }}
-  v4_default_ip: {{ instance.nic[0].ipaddress }}
-  {% if instance.publicip %}
-  v4_public_ip: {{ instance.publicip }}
-  {% endif %}
-
-  zone: {{ instance.zonename }}
-  domain: {{ instance.domain | lower }}
-  account: {{ instance.account }}
-  {% if instance.project %}
-  project: {{ instance.project }}
-  {% endif %}
-
-  username: {{ instance.username }}
-  {% if instance.group %}
-  group: {{ instance.group }}
-  {% endif %}
-
-  {% if instance.tags %}
-  tags:
-  {% for tag in instance.tags %}
-    {{ tag.key }}: {{ tag.value }}
-  {% endfor %}
-  {% endif %}
-
-  template: {{ instance.templatename }}
-  service_offering: {{ instance.serviceofferingname }}
-  {% if instance.diskofferingname is defined %}
-  disk_offering: {{ instance.diskofferingname }}
-  {% endif %}
-  {% if instance.affinitygroup %}
-  affinity_groups:
-    {% for ag in instance.affinitygroup %}
-    - {{ ag.name }}
-    {% endfor %}
-  {% endif %}
-  networks:
-    {% for nic in instance.nic %}
-    - {{ nic.networkname }}
-    {% endfor %}
-
-  ha_enabled: {{ instance.haenable }}
-  password_enabled: {{ instance.passwordenabled }}
-
-  hypervisor: {{ instance.hypervisor | lower }}
-  cpu_speed: {{ instance.cpuspeed }}
-  cpu_number: {{ instance.cpunumber }}
-  memory: {{ instance.memory }}
-  dynamically_scalable: {{ instance.isdynamicallyscalable }}
-
-  state: {{ instance.state }}
-  cpu_usage: {{ instance.cpuused }}
-  created: {{ instance.created }}
-"""
-
-import yaml
+from ansible import constants as C
 from ansible.module_utils.basic import missing_required_lib
 from ansible.plugins.inventory import AnsibleError, BaseInventoryPlugin, Constructable
-from jinja2 import Template
+from ansible.utils.unsafe_proxy import wrap_var
 
 from ..module_utils.cloudstack import HAS_LIB_CS
 
@@ -188,7 +122,6 @@ class InventoryModule(BaseInventoryPlugin, Constructable):
         if not HAS_LIB_CS:
             raise AnsibleError(missing_required_lib("cs"))
         self._cs = None
-        self._normalization_template = Template(INVENTORY_NORMALIZATION_J2)
 
     def init_cs(self):
 
@@ -262,10 +195,52 @@ class InventoryModule(BaseInventoryPlugin, Constructable):
 
         return args
 
+    # Takes 'instance' object as returned from ACS and returns 'instance' object as returned by this inventory plugin.
+    # The data structure of this inventory has been designed according to the following criteria:
+    # - do not duplicate/compete with Ansible instance facts
+    # - do not duplicate/compete with Cloudstack facts modules
+    # - hide internal ACS structures and identifiers
+    # - if possible use similar naming to previous inventory script
+    # - prefer non-existing attributes over null values
+    # - populate the data required to group and filter instances
     def normalize_instance_data(self, instance):
-        inventory_instance_str = self._normalization_template.render(instance=instance)
-        inventory_instance = yaml.load(inventory_instance_str, Loader=yaml.FullLoader)
-        return inventory_instance["instance"]
+        data = {
+            "name": instance["name"],
+            "hostname": instance.get("hostname") or instance["name"].lower(),
+            "v4_default_ip": instance["nic"][0].get("ipaddress"),
+            "zone": instance.get("zonename"),
+            "domain": (instance.get("domain") or "").lower(),
+            "account": instance.get("account"),
+            "username": instance.get("username"),
+            "template": instance.get("templatename"),
+            "service_offering": instance.get("serviceofferingname"),
+            "networks": [nic.get("networkname") for nic in instance["nic"]],
+            "ha_enabled": instance.get("haenable"),
+            "password_enabled": instance.get("passwordenabled"),
+            "hypervisor": (instance.get("hypervisor") or "").lower(),
+            "cpu_speed": instance.get("cpuspeed"),
+            "cpu_number": instance.get("cpunumber"),
+            "memory": instance.get("memory"),
+            "dynamically_scalable": instance.get("isdynamicallyscalable"),
+            "state": instance.get("state"),
+            "cpu_usage": instance.get("cpuused"),
+            "created": instance.get("created"),
+        }
+        if instance.get("publicip"):
+            data["v4_public_ip"] = instance["publicip"]
+        if instance.get("project"):
+            data["project"] = instance["project"]
+        if instance.get("group"):
+            data["group"] = instance["group"]
+        if instance.get("tags"):
+            data["tags"] = {tag["key"]: tag.get("value") for tag in instance["tags"]}
+        if "diskofferingname" in instance:
+            data["disk_offering"] = instance["diskofferingname"]
+        if instance.get("affinitygroup"):
+            data["affinity_groups"] = [ag["name"] for ag in instance["affinitygroup"]]
+
+        # Values are controlled by CloudStack users, never evaluate them as templates
+        return wrap_var(data)
 
     def parse(self, inventory, loader, path, cache=False):
 
@@ -287,12 +262,23 @@ class InventoryModule(BaseInventoryPlugin, Constructable):
         # Retrieve the filtered list of instances
         instances = self.query_api("listVirtualMachines", **self.get_filters())
 
+        # Names are not unique in CloudStack, count them by id as paging may return an instance twice
+        name_count = Counter(name for _id, name in {(i["id"], i["name"]) for i in instances})
+
         for instance in instances:
 
-            # we normalize the instance data using the embedded J2 template
+            # Names are chosen by CloudStack users: variables of a host named like a group would be set for the whole group
+            inventory_name = instance["name"]
+            if not re.fullmatch(r"[\w.-]+", inventory_name) or inventory_name in self.inventory.groups or inventory_name in C.LOCALHOST:
+                self.display.warning("Skipping instance %r: invalid name, or name of an inventory group or localhost" % inventory_name)
+                continue
+            if name_count[inventory_name] > 1:
+                self.display.warning("Skipping instance %r (%s): name is used by multiple instances" % (inventory_name, instance["id"]))
+                continue
+
+            # we normalize the instance data
             instance = self.normalize_instance_data(instance)
 
-            inventory_name = instance["name"]
             self.inventory.add_host(inventory_name, group="cloudstack")
 
             for attribute, value in instance.items():
@@ -313,3 +299,9 @@ class InventoryModule(BaseInventoryPlugin, Constructable):
 
             # Create groups based on variable values and add the corresponding hosts to it
             self._add_host_to_keyed_groups(self.get_option("keyed_groups"), instance, inventory_name, strict=strict)
+
+        # Groups may have been created after a host with the same name, Ansible would then target the host instead of the group
+        for inventory_name in name_count:
+            if inventory_name in self.inventory.groups and inventory_name in self.inventory.hosts:
+                self.display.warning("Removing instance %r: name of an inventory group" % inventory_name)
+                self.inventory.remove_host(self.inventory.hosts[inventory_name])
